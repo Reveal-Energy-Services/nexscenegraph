@@ -1,10 +1,14 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace Veldrid.SceneGraph.Wpf.Element
 {
@@ -31,15 +35,13 @@ namespace Veldrid.SceneGraph.Wpf.Element
             {
                 UpdateReallyLoopRendering();
 
-                if (null != m_surface && !m_isReallyLoopRendering && m_surface.IsFrontBufferAvailable)
-                {
-                    Render();
-                }
-                    
+                // With software fallback on, D3DImage keeps the old surface while the front buffer is gone and
+                // ignores SetBackBuffer with that same surface, so coming back needs a new one, not just a render.
+                if (null != m_surface && m_surface.IsFrontBufferAvailable)
+                    RecoverSurface();
             };
             IsVisibleChanged += delegate { UpdateReallyLoopRendering(); };
-            
-            
+            Loaded += delegate { TrackDisplayChanges(this); };
         }
 
         #endregion
@@ -236,7 +238,69 @@ namespace Veldrid.SceneGraph.Wpf.Element
         }
 
         #endregion
-        
+
+        #region Display changes
+
+        /// <summary>
+        /// Gives the surface a new shared back buffer, on a new D3D9 device if the old one was lost. A monitor
+        /// plugged or unplugged can leave the old surface on a device WPF can no longer read from.
+        /// </summary>
+        private void RecoverSurface()
+        {
+            if (Renderer == null || Surface == null || IsInDesignMode)
+                return;
+
+            try
+            {
+                DXImageSource.RecreateDeviceIfLost();
+                UpdateSize(); // Reset creates a new render target, renders into it and hands it to the surface.
+            }
+            catch (Exception ex)
+            {
+                // Runs from a display-change notification with no caller to report to. If the D3D11 device itself
+                // was removed this cannot succeed; the next arrange or render surfaces the error to the application.
+                Trace.TraceWarning($"{nameof(DXElement)}: could not recover the surface after a display change: {ex.Message}");
+            }
+        }
+
+        // SystemEvents is static, so a direct subscription would keep every element alive; hold them weakly instead.
+        private static readonly object s_displayLock = new object();
+        private static readonly List<WeakReference<DXElement>> s_displayListeners = new List<WeakReference<DXElement>>();
+        private static bool s_isSubscribedToDisplayChanges;
+
+        private static void TrackDisplayChanges(DXElement element)
+        {
+            lock (s_displayLock)
+            {
+                s_displayListeners.RemoveAll(r => !r.TryGetTarget(out var e) || e == element);
+                s_displayListeners.Add(new WeakReference<DXElement>(element));
+
+                if (s_isSubscribedToDisplayChanges)
+                    return;
+                SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+                s_isSubscribedToDisplayChanges = true;
+            }
+        }
+
+        private static void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            List<DXElement> elements;
+            lock (s_displayLock)
+            {
+                s_displayListeners.RemoveAll(r => !r.TryGetTarget(out _));
+                elements = s_displayListeners
+                    .Select(r => r.TryGetTarget(out var element) ? element : null)
+                    .Where(element => element != null)
+                    .ToList();
+            }
+
+            // May be raised off the UI thread. Background priority also lets pending layout and rendering run first.
+            foreach (var element in elements)
+                element.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(element.RecoverSurface));
+        }
+
+        #endregion
+
         #region Render
 
         /// <summary>
@@ -246,6 +310,13 @@ namespace Veldrid.SceneGraph.Wpf.Element
         {
             if (Renderer == null || Surface == null || IsInDesignMode)
                 return;
+
+            // Another element found the shared D3D9 device lost and recreated it; this back buffer is on the old one.
+            if (Surface.IsBackBufferStale)
+            {
+                UpdateSize();
+                return;
+            }
 
             Renderer.Render(GetDrawEventArgs());
             Surface.Invalidate();

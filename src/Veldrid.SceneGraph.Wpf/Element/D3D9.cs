@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Runtime.InteropServices;
+using SharpGen.Runtime;
 using Vortice.Direct3D9;
 
 namespace Veldrid.SceneGraph.Wpf.Element
@@ -35,6 +36,29 @@ namespace Veldrid.SceneGraph.Wpf.Element
         }
 
         public IDirect3DDevice9Ex Device => m_device ?? throw new ObjectDisposedException(nameof(D3D9));
+
+        /// <summary>
+        /// True when the device is removed, hung or lost, for example after the adapter it was created on stops
+        /// driving a display. A D3D9Ex device cannot be reset from those states, only recreated.
+        /// </summary>
+        public bool IsLost
+        {
+            get
+            {
+                if (m_device == null)
+                    return true;
+                try
+                {
+                    // Success codes such as S_PRESENT_OCCLUDED do not throw; D3DERR_DEVICELOST/HUNG/REMOVED do.
+                    m_device.CheckDeviceState(IntPtr.Zero);
+                    return false;
+                }
+                catch (SharpGenException)
+                {
+                    return true;
+                }
+            }
+        }
 
         [DllImport("user32.dll", SetLastError = false)]
         static extern IntPtr GetDesktopWindow();

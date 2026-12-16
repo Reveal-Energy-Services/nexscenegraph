@@ -394,6 +394,7 @@ namespace Veldrid.SceneGraph.Wpf
         {
             _graphicsDevice.WaitForIdle();
             _factory.DisposeCollector.DisposeAll();
+            RenderGraph.RenderGroupState.ReleaseDevice(_graphicsDevice);
             _graphicsDevice.Dispose();
             _graphicsDevice = null;
         }

@@ -124,6 +124,9 @@ namespace Veldrid.SceneGraph.Viewer
 
             SwapBuffers(device);
 
+            // The frame's commands have completed (Draw waits for them): release what the scene stopped using.
+            DeviceResourceTracker.For(device).EndFrame();
+
             var postSwap = _stopWatch.ElapsedMilliseconds;
 
             if (_doFrameCapture)

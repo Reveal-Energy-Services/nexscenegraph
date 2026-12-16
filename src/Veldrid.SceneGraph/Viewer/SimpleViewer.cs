@@ -299,6 +299,7 @@ namespace Veldrid.SceneGraph.Viewer
         {
             GraphicsDevice.WaitForIdle();
             _factory.DisposeCollector.DisposeAll();
+            RenderGraph.RenderGroupState.ReleaseDevice(GraphicsDevice);
             GraphicsDevice.Dispose();
             GraphicsDevice = null;
         }

@@ -53,12 +53,20 @@ namespace Veldrid.SceneGraph.AssetPrimitives
         private Texture _deviceTexture;
         private Texture _stagingTexture;
 
+        /// <summary>
+        /// Creates a device texture holding this data with <paramref name="rf"/>; the caller owns it. Later
+        /// <see cref="UpdateDeviceTexture"/> calls refresh the texture created last.
+        /// </summary>
         public unsafe Texture CreateDeviceTexture(GraphicsDevice gd, ResourceFactory rf, TextureUsage usage)
         {
             _deviceTexture = rf.CreateTexture(new TextureDescription(
                 Width, Height, Depth, MipLevels, ArrayLayers, Format, usage, Type));
 
-            _stagingTexture = rf.CreateTexture(new TextureDescription(
+            // The staging texture only serves updates of the texture created last, so this object owns it. Through a
+            // DisposeCollectorResourceFactory every call would add one (and a command list) that the collector keeps
+            // until the device is disposed.
+            _stagingTexture?.Dispose();
+            _stagingTexture = DeviceResourceTracker.Untracked(rf).CreateTexture(new TextureDescription(
                 Width, Height, Depth, MipLevels, ArrayLayers, Format, TextureUsage.Staging, Type));
 
             ulong offset = 0;
@@ -82,13 +90,31 @@ namespace Veldrid.SceneGraph.AssetPrimitives
                 }
             }
 
-            var cl = rf.CreateCommandList();
+            CopyStagingToDevice(gd, rf);
+
+            return _deviceTexture;
+        }
+
+        /// <summary>
+        /// Called by the owner of <paramref name="deviceTexture"/> before disposing it: if it is the texture
+        /// <see cref="UpdateDeviceTexture"/> refreshes, updates stop and the staging texture is disposed.
+        /// </summary>
+        internal void ForgetDeviceTexture(Texture deviceTexture)
+        {
+            if (_deviceTexture != deviceTexture) return;
+
+            _deviceTexture = null;
+            _stagingTexture?.Dispose();
+            _stagingTexture = null;
+        }
+
+        private void CopyStagingToDevice(GraphicsDevice gd, ResourceFactory rf)
+        {
+            using var cl = DeviceResourceTracker.Untracked(rf).CreateCommandList();
             cl.Begin();
             cl.CopyTexture(_stagingTexture, _deviceTexture);
             cl.End();
             gd.SubmitCommands(cl);
-
-            return _deviceTexture;
         }
 
         public unsafe void UpdateDeviceTexture(GraphicsDevice gd, ResourceFactory rf)
@@ -116,11 +142,7 @@ namespace Veldrid.SceneGraph.AssetPrimitives
                 }
             }
 
-            var cl = rf.CreateCommandList();
-            cl.Begin();
-            cl.CopyTexture(_stagingTexture, _deviceTexture);
-            cl.End();
-            gd.SubmitCommands(cl);
+            CopyStagingToDevice(gd, rf);
         }
 
         private uint GetFormatSize(PixelFormat format)

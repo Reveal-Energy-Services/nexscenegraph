@@ -60,6 +60,9 @@ namespace Veldrid.SceneGraph.RenderGraph
 
         private ICamera _camera;
 
+        // Marks the drawables this frame reaches as in use, so that they keep their GPU buffers.
+        private DeviceResourceTracker _resourceTracker;
+
         protected CullVisitor() :
             base(VisitorType.CullAndAssembleVisitor, TraversalModeType.TraverseActiveChildren)
         {
@@ -166,7 +169,11 @@ namespace Veldrid.SceneGraph.RenderGraph
         public override void Apply(IGeode geode)
         {
             var bb = geode.GetBoundingBox();
-            if (geode.IsCullingActive && IsCulled(bb, ModelMatrixStack.Peek())) return;
+            if (geode.IsCullingActive && IsCulled(bb, ModelMatrixStack.Peek()))
+            {
+                MarkUsed(geode);
+                return;
+            }
 
             var needsPop = false;
             if (geode.HasPipelineState)
@@ -259,6 +266,9 @@ namespace Veldrid.SceneGraph.RenderGraph
         /// <param name="billboard"></param>
         public override void Apply(IBillboard billboard)
         {
+            // Its drawables are not visited on their own.
+            MarkUsed(billboard);
+
             var bb = billboard.GetBoundingBox();
             if (billboard.IsCullingActive && IsCulled(bb, ModelMatrixStack.Peek())) return;
 
@@ -337,6 +347,9 @@ namespace Veldrid.SceneGraph.RenderGraph
 
         public override void Apply(IDrawable drawable)
         {
+            // Culled or not: only a drawable that leaves the scene, or is switched off, gives up its GPU buffers.
+            MarkUsed(drawable);
+
             var bb = drawable.GetBoundingBox();
 
             // Check custom cull callback
@@ -456,6 +469,19 @@ namespace Veldrid.SceneGraph.RenderGraph
         {
             var vp = ViewMatrix.PostMultiply(ProjectionMatrix);
             CullingFrustum.SetViewProjectionMatrix(vp);
+
+            _resourceTracker = null != GraphicsDevice ? DeviceResourceTracker.For(GraphicsDevice) : null;
+        }
+
+        private void MarkUsed(IDrawable drawable)
+        {
+            if (null != _resourceTracker && drawable is IDeviceResourceOwner owner) owner.MarkUsed(_resourceTracker);
+        }
+
+        private void MarkUsed(IGeode geode)
+        {
+            if (null == _resourceTracker) return;
+            for (var i = 0; i < geode.GetNumDrawables(); ++i) MarkUsed(geode.GetDrawable(i));
         }
 
         private bool IsCulled(IBoundingBox bb, Matrix4x4 modelMatrix)

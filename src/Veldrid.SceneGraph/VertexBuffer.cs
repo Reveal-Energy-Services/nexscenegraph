@@ -17,7 +17,7 @@ namespace Veldrid.SceneGraph
         T[] VertexData { get; set; }
     }
 
-    public class VertexBuffer<T> : IVertexBuffer<T> where T : unmanaged
+    public class VertexBuffer<T> : IVertexBuffer<T>, IDeviceResourceOwner where T : unmanaged
     {
         private bool _dirtyFlag;
 
@@ -45,11 +45,13 @@ namespace Veldrid.SceneGraph
                 var vtxBufferDesc =
                     new BufferDescription((uint) (VertexData.Length * SizeOfVertexData), BufferUsage.VertexBuffer);
 
-                vbo = factory.CreateBuffer(vtxBufferDesc);
+                // The collector would keep it until the device is disposed; the tracker frees it once unused.
+                vbo = DeviceResourceTracker.Untracked(factory).CreateBuffer(vtxBufferDesc);
 
                 device.UpdateBuffer(vbo, 0, VertexData);
 
                 _vertexBufferCache.Add(device, vbo);
+                DeviceResourceTracker.For(device).Track(this);
             }
             else
             {
@@ -76,6 +78,11 @@ namespace Veldrid.SceneGraph
             }
 
             _dirtyFlag = false;
+        }
+
+        void IDeviceResourceOwner.ReleaseDeviceResources(GraphicsDevice device, List<IDisposable> released)
+        {
+            if (_vertexBufferCache.Remove(device, out var vbo)) released.Add(vbo);
         }
 
         public static IVertexBuffer<T> Create()

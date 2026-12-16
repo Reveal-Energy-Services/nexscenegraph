@@ -34,13 +34,14 @@ namespace Veldrid.SceneGraph
         IVertexBuffer InstanceVertexBuffer { get; set; }
     }
 
-    public class Geometry<T> : Drawable, IGeometry<T> where T : unmanaged, IPrimitiveElement
+    public class Geometry<T> : Drawable, IGeometry<T>, IDeviceResourceOwner where T : unmanaged, IPrimitiveElement
     {
         private readonly Dictionary<GraphicsDevice, DeviceBuffer> _indexBufferCache
             = new Dictionary<GraphicsDevice, DeviceBuffer>();
 
         private uint[] _indexData;
 
+        // Per device: this geometry's own vertex buffer, then InstanceVertexBuffer's, which belongs to that object.
         private readonly Dictionary<GraphicsDevice, List<DeviceBuffer>> _vertexBufferCache
             = new Dictionary<GraphicsDevice, List<DeviceBuffer>>();
 
@@ -57,6 +58,8 @@ namespace Veldrid.SceneGraph
             get => _vertexData;
             set
             {
+                foreach (var (device, buffers) in _vertexBufferCache)
+                    DeviceResourceTracker.For(device).Retire(buffers[0]);
                 _vertexBufferCache.Clear();
                 _vertexData = value;
             }
@@ -69,9 +72,23 @@ namespace Veldrid.SceneGraph
             get => _indexData;
             set
             {
+                foreach (var (device, buffer) in _indexBufferCache)
+                    DeviceResourceTracker.For(device).Retire(buffer);
                 _indexBufferCache.Clear();
                 _indexData = value;
             }
+        }
+
+        void IDeviceResourceOwner.ReleaseDeviceResources(GraphicsDevice device, List<IDisposable> released)
+        {
+            if (_vertexBufferCache.Remove(device, out var buffers)) released.Add(buffers[0]);
+            if (_indexBufferCache.Remove(device, out var indexBuffer)) released.Add(indexBuffer);
+        }
+
+        void IDeviceResourceOwner.MarkUsed(DeviceResourceTracker tracker)
+        {
+            tracker.Use(this);
+            if (InstanceVertexBuffer is IDeviceResourceOwner instanceBuffer) tracker.Use(instanceBuffer);
         }
 
         // public T[] GetVertexArray()
@@ -101,34 +118,67 @@ namespace Veldrid.SceneGraph
 
         public override void ConfigureDeviceBuffers(GraphicsDevice device, ResourceFactory factory)
         {
-            if (_vertexBufferCache.ContainsKey(device) && _indexBufferCache.ContainsKey(device)) return;
-
-            var vertexBuffers = new List<DeviceBuffer>();
-
-            var vtxBufferDesc =
-                new BufferDescription((uint) (VertexData.Length * SizeOfVertexData), BufferUsage.VertexBuffer);
-            var vbo = factory.CreateBuffer(vtxBufferDesc);
-            device.UpdateBuffer(vbo, 0, VertexData);
-
-            vertexBuffers.Add(vbo);
-
-            if (null != InstanceVertexBuffer)
+            var hasVertexBuffers = _vertexBufferCache.TryGetValue(device, out var vertexBuffers);
+            var hasIndexBuffer = _indexBufferCache.ContainsKey(device);
+            if (hasVertexBuffers && hasIndexBuffer)
             {
-                InstanceVertexBuffer.ConfigureDeviceBuffers(device, factory);
-                var ivbo = InstanceVertexBuffer.GetVertexBufferForDevice(device);
-                vertexBuffers.Add(ivbo);
+                if (null != InstanceVertexBuffer || vertexBuffers.Count > 1)
+                    UpdateInstanceBuffer(device, factory, vertexBuffers);
+                return;
             }
 
+            // The collector would keep these until the device is disposed; the tracker frees them once unused.
+            var tracker = DeviceResourceTracker.For(device);
+            var untrackedFactory = DeviceResourceTracker.Untracked(factory);
 
-            _vertexBufferCache.Add(device, vertexBuffers);
+            if (!hasVertexBuffers)
+            {
+                vertexBuffers = new List<DeviceBuffer>();
 
+                var vtxBufferDesc =
+                    new BufferDescription((uint) (VertexData.Length * SizeOfVertexData), BufferUsage.VertexBuffer);
+                var vbo = untrackedFactory.CreateBuffer(vtxBufferDesc);
+                device.UpdateBuffer(vbo, 0, VertexData);
 
-            var idxBufferDesc =
-                new BufferDescription((uint) (IndexData.Length * sizeof(uint)), BufferUsage.IndexBuffer);
-            var ibo = factory.CreateBuffer(idxBufferDesc);
-            device.UpdateBuffer(ibo, 0, IndexData);
+                vertexBuffers.Add(vbo);
 
-            _indexBufferCache.Add(device, ibo);
+                if (null != InstanceVertexBuffer)
+                {
+                    InstanceVertexBuffer.ConfigureDeviceBuffers(device, factory);
+                    var ivbo = InstanceVertexBuffer.GetVertexBufferForDevice(device);
+                    vertexBuffers.Add(ivbo);
+                }
+
+                _vertexBufferCache.Add(device, vertexBuffers);
+            }
+
+            if (!hasIndexBuffer)
+            {
+                var idxBufferDesc =
+                    new BufferDescription((uint) (IndexData.Length * sizeof(uint)), BufferUsage.IndexBuffer);
+                var ibo = untrackedFactory.CreateBuffer(idxBufferDesc);
+                device.UpdateBuffer(ibo, 0, IndexData);
+
+                _indexBufferCache.Add(device, ibo);
+            }
+
+            tracker.Track(this);
+        }
+
+        // InstanceVertexBuffer's device buffer is not this geometry's: it is recreated if that object's resources were
+        // released, and changes with the property. Keep the cached list pointing at the current one.
+        private void UpdateInstanceBuffer(GraphicsDevice device, ResourceFactory factory, List<DeviceBuffer> vertexBuffers)
+        {
+            if (null == InstanceVertexBuffer)
+            {
+                vertexBuffers.RemoveRange(1, vertexBuffers.Count - 1);
+                return;
+            }
+
+            InstanceVertexBuffer.ConfigureDeviceBuffers(device, factory);
+            var ivbo = InstanceVertexBuffer.GetVertexBufferForDevice(device);
+            if (vertexBuffers.Count < 2) vertexBuffers.Add(ivbo);
+            else vertexBuffers[1] = ivbo;
         }
 
         public override List<DeviceBuffer> GetVertexBufferForDevice(GraphicsDevice device)

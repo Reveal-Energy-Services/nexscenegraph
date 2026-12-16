@@ -219,6 +219,7 @@ namespace Veldrid.SceneGraph.Wpf
 
             _offscreenColorResource?.Dispose();
             _offscreenColorResource = null;
+            DisposeOffscreenTargets();
 
             // These keep their own factories; every D3D11 resource holds a reference to its device.
             _sceneContext?.DestroyDeviceObjects();
@@ -294,6 +295,16 @@ namespace Veldrid.SceneGraph.Wpf
             _viewerInputEvents.OnNext(eventAdapter);
         }
 
+        private void DisposeOffscreenTargets()
+        {
+            _offscreenFB?.Dispose();
+            _offscreenFB = null;
+            _offscreenColor?.Dispose();
+            _offscreenColor = null;
+            _offscreenDepth?.Dispose();
+            _offscreenDepth = null;
+        }
+
         protected override void ResetCore(DrawEventArgs args)
         {
             
@@ -317,7 +328,12 @@ namespace Veldrid.SceneGraph.Wpf
             
             
             //_sceneContext.RecreateWindowSizedResources(_graphicsDevice, _factory, width, height);
-            
+
+            // The targets for the previous size. Created through _factory, they stayed (with their GPU memory) until
+            // the device was disposed: every resize of the view added a set.
+            DisposeOffscreenTargets();
+            var targetFactory = _factory.Factory;
+
             var mainColorDesc = TextureDescription.Texture2D(
                 width,
                 height,
@@ -326,7 +342,7 @@ namespace Veldrid.SceneGraph.Wpf
                 PixelFormat.B8_G8_R8_A8_UNorm,
                 TextureUsage.RenderTarget);
 
-            _offscreenColor = _factory.CreateTexture(mainColorDesc);
+            _offscreenColor = targetFactory.CreateTexture(mainColorDesc);
 
             _offscreenColorResource?.Dispose();
             _offscreenColorResource = null;
@@ -337,7 +353,7 @@ namespace Veldrid.SceneGraph.Wpf
                 _offscreenColorResource = new Vortice.Direct3D11.ID3D11Resource(texturePointer);
             }
             
-            _offscreenDepth = _factory.CreateTexture(TextureDescription.Texture2D(
+            _offscreenDepth = targetFactory.CreateTexture(TextureDescription.Texture2D(
                 width, 
                 height, 
                 1, 
@@ -345,7 +361,7 @@ namespace Veldrid.SceneGraph.Wpf
                 PixelFormat.D24_UNorm_S8_UInt, 
                 TextureUsage.DepthStencil));
             
-            _offscreenFB = _factory.CreateFramebuffer(new FramebufferDescription(_offscreenDepth, _offscreenColor));
+            _offscreenFB = targetFactory.CreateFramebuffer(new FramebufferDescription(_offscreenDepth, _offscreenColor));
 
             var od = _offscreenFB.OutputDescription;
             

@@ -44,6 +44,8 @@ namespace Veldrid.SceneGraph.RenderGraph
         private readonly Dictionary<Tuple<IPipelineState, PrimitiveTopology, string>, List<IRenderGroupState>>
             RenderGroupStateCache;
 
+        private GraphicsDevice _device;
+
         protected RenderGroup()
         {
             RenderGroupStateCache =
@@ -57,12 +59,35 @@ namespace Veldrid.SceneGraph.RenderGraph
 
         public void Reset()
         {
-            // TODO - maybe implement an LRU cache here so that the size of the cache doesn't
-            // Grow indefinitely as a user navigates a scene.
-            foreach (var rgs in GetStateList()) rgs.Elements.Clear();
+            // A state no frame has drawn for DeviceResourceTracker.StateTimeout lost its drawables: they left the
+            // scene, were switched off or now use another pipeline state. Release it, with its pipeline and resource
+            // set; otherwise the cache, and the GPU memory it holds, grows with every drawable the scene ever had.
+            // Clearing the whole cache instead would recreate every pipeline each frame.
+            var clock = _device != null ? DeviceResourceTracker.For(_device).Clock : (TimeSpan?) null;
 
-            // This call is *crazy* expensive
-            //RenderGroupStateCache.Clear();
+            List<Tuple<IPipelineState, PrimitiveTopology, string>> emptyKeys = null;
+            foreach (var (key, renderGroupStateList) in RenderGroupStateCache)
+            {
+                foreach (var rgs in renderGroupStateList) rgs.Elements.Clear();
+
+                if (clock is not { } now) continue;
+
+                renderGroupStateList.RemoveAll(state =>
+                {
+                    if (state is not RenderGroupState rgs || now - rgs.LastDrawn < DeviceResourceTracker.StateTimeout)
+                        return false;
+
+                    rgs.ReleaseUnmanagedResources();
+                    return true;
+                });
+
+                if (renderGroupStateList.Count == 0)
+                    (emptyKeys ??= new List<Tuple<IPipelineState, PrimitiveTopology, string>>()).Add(key);
+            }
+
+            if (emptyKeys != null)
+                foreach (var key in emptyKeys)
+                    RenderGroupStateCache.Remove(key);
         }
 
         public IEnumerable<IRenderGroupState> GetStateList()
@@ -80,6 +105,8 @@ namespace Veldrid.SceneGraph.RenderGraph
 
             var maxAllowedDrawables = 65536u / modelOffset;
 
+            _device = device;
+
             var key = new Tuple<IPipelineState, PrimitiveTopology, string>(pso, pt, drawable.VertexLayoutsDescription);
             if (RenderGroupStateCache.TryGetValue(key, out var renderGroupStateList))
             {
@@ -88,15 +115,24 @@ namespace Veldrid.SceneGraph.RenderGraph
                     if (renderGroupState.Elements.Count < maxAllowedDrawables)
                         return renderGroupState;
 
-                renderGroupStateList.Add(RenderGroupState.Create(pso, pt, drawable.VertexLayouts));
+                renderGroupStateList.Add(CreateState(device, pso, pt, drawable));
                 return renderGroupStateList.Last();
             }
 
-            renderGroupStateList = new List<IRenderGroupState>
-                {RenderGroupState.Create(pso, pt, drawable.VertexLayouts)};
+            renderGroupStateList = new List<IRenderGroupState> {CreateState(device, pso, pt, drawable)};
             RenderGroupStateCache.Add(key, renderGroupStateList);
 
             return renderGroupStateList.Last();
+        }
+
+        private static IRenderGroupState CreateState(GraphicsDevice device, IPipelineState pso, PrimitiveTopology pt,
+            IDrawable drawable)
+        {
+            var state = RenderGroupState.Create(pso, pt, drawable.VertexLayouts);
+
+            // A new state counts as drawn now, so that Reset keeps it until a frame has had the chance to draw it.
+            if (state is RenderGroupState rgs) rgs.LastDrawn = DeviceResourceTracker.For(device).Clock;
+            return state;
         }
 
         public static IRenderGroup Create()

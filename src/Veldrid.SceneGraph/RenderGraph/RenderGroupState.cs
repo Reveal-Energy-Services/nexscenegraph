@@ -39,6 +39,30 @@ namespace Veldrid.SceneGraph.RenderGraph
         {
             OffsetArrayList = new List<uint[]>();
         }
+
+        // Everything created for this render info, which owns it; textures also with the ProcessedTexture that made
+        // them, so that it stops updating a texture once it is disposed.
+        internal readonly List<IDisposable> Resources = new List<IDisposable>();
+        internal readonly List<(AssetPrimitives.ProcessedTexture Source, Texture Texture)> Textures =
+            new List<(AssetPrimitives.ProcessedTexture, Texture)>();
+
+        internal T Own<T>(T resource) where T : IDisposable
+        {
+            Resources.Add(resource);
+            return resource;
+        }
+
+        /// <summary>
+        /// Gives up everything this render info created, adding it to <paramref name="released"/> for the caller to
+        /// dispose, users before what they use.
+        /// </summary>
+        internal void Release(List<IDisposable> released)
+        {
+            foreach (var (source, texture) in Textures) source.ForgetDeviceTexture(texture);
+            for (var i = Resources.Count - 1; i >= 0; --i) released.Add(Resources[i]);
+            Resources.Clear();
+            Textures.Clear();
+        }
     }
 
     public interface IRenderGroupState
@@ -55,7 +79,7 @@ namespace Veldrid.SceneGraph.RenderGraph
         void ReleaseUnmanagedResources();
     }
 
-    public class RenderGroupState : IRenderGroupState
+    public class RenderGroupState : IRenderGroupState, IDeviceResourceOwner
     {
         private static readonly Dictionary<ShaderSetCacheKey, (Shader, Shader)> s_shaderSets
             = new Dictionary<ShaderSetCacheKey, (Shader, Shader)>();
@@ -78,8 +102,32 @@ namespace Veldrid.SceneGraph.RenderGraph
 
         public List<RenderGroupElement> Elements { get; } = new List<RenderGroupElement>();
 
+        /// <summary>
+        /// When this state was last drawn, by <see cref="DeviceResourceTracker.Clock"/>: set by every
+        /// <see cref="GetPipelineAndResources"/>, which the renderer calls for each frame the state has elements.
+        /// </summary>
+        internal TimeSpan LastDrawn { get; set; }
+
         public RenderInfo GetPipelineAndResources(GraphicsDevice graphicsDevice, ResourceFactory resourceFactory,
             ResourceLayout vpLayout, Framebuffer framebuffer)
+        {
+            var tracker = DeviceResourceTracker.For(graphicsDevice);
+            LastDrawn = tracker.Clock;
+            tracker.Use(this);
+
+            // The uniforms and vertex buffers this state binds are in use as long as the state is drawn.
+            foreach (var uniform in PipelineState.UniformList)
+                if (uniform is IDeviceResourceOwner owner)
+                    tracker.Use(owner);
+            foreach (var vertexBuffer in PipelineState.VertexBufferList)
+                if (vertexBuffer is IDeviceResourceOwner owner)
+                    tracker.Use(owner);
+
+            return GetOrCreateRenderInfo(graphicsDevice, resourceFactory, vpLayout, framebuffer, tracker);
+        }
+
+        private RenderInfo GetOrCreateRenderInfo(GraphicsDevice graphicsDevice, ResourceFactory resourceFactory,
+            ResourceLayout vpLayout, Framebuffer framebuffer, DeviceResourceTracker tracker)
         {
             var alignment = graphicsDevice.UniformBufferMinOffsetAlignment;
             var hostBufferStride = 1u;
@@ -98,9 +146,18 @@ namespace Veldrid.SceneGraph.RenderGraph
             {
                 if (ri.ModelViewBuffer.SizeInBytes == nDrawables * modelViewMatrixObjSizeInBytes)
                     return ri;
-                // Number of drawables has changed!
+
+                // Number of drawables has changed! The old resources may still be bound in this frame's commands, so
+                // they are disposed once the frame has run.
                 RenderInfoCache.Remove(key);
+                var replaced = new List<IDisposable>();
+                ri.Release(replaced);
+                foreach (var resource in replaced) tracker.Retire(resource);
             }
+
+            // Created on the factory a DisposeCollectorResourceFactory wraps: the collector would keep them until the
+            // device is disposed. The render info owns them, and this state releases it once it is no longer drawn.
+            var factory = DeviceResourceTracker.Untracked(resourceFactory);
 
             ri = new RenderInfo();
             ri.HostBufferStride = hostBufferStride;
@@ -117,8 +174,8 @@ namespace Veldrid.SceneGraph.RenderGraph
             UniformStrides.Add(modelViewMatrixObjSizeInBytes);
 
             ri.ModelViewBuffer =
-                resourceFactory.CreateBuffer(new BufferDescription(modelViewMatrixObjSizeInBytes * nDrawables,
-                    BufferUsage.UniformBuffer | BufferUsage.DynamicWrite));
+                ri.Own(factory.CreateBuffer(new BufferDescription(modelViewMatrixObjSizeInBytes * nDrawables,
+                    BufferUsage.UniformBuffer | BufferUsage.DynamicWrite)));
 
             resourceLayoutElementDescriptionList.Add(
                 new ResourceLayoutElementDescription("Model", ResourceKind.UniformBuffer, ShaderStages.Vertex,
@@ -133,10 +190,11 @@ namespace Veldrid.SceneGraph.RenderGraph
             foreach (var tex2d in PipelineState.TextureList)
             {
                 var deviceTexture =
-                    tex2d.ProcessedTexture.CreateDeviceTexture(graphicsDevice, resourceFactory,
-                        TextureUsage.Sampled);
+                    ri.Own(tex2d.ProcessedTexture.CreateDeviceTexture(graphicsDevice, factory,
+                        TextureUsage.Sampled));
+                ri.Textures.Add((tex2d.ProcessedTexture, deviceTexture));
                 var textureView =
-                    resourceFactory.CreateTextureView(deviceTexture);
+                    ri.Own(factory.CreateTextureView(deviceTexture));
 
                 resourceLayoutElementDescriptionList.Add(
                     new ResourceLayoutElementDescription(tex2d.TextureName, ResourceKind.TextureReadOnly,
@@ -148,7 +206,7 @@ namespace Veldrid.SceneGraph.RenderGraph
                 );
 
                 bindableResourceList.Add(textureView);
-                var sampler = resourceFactory.CreateSampler(tex2d.SamplerDescription);
+                var sampler = ri.Own(factory.CreateSampler(tex2d.SamplerDescription));
                 bindableResourceList.Add(sampler);
                 
                 
@@ -171,15 +229,15 @@ namespace Veldrid.SceneGraph.RenderGraph
             foreach (var vertexBuffer in PipelineState.VertexBufferList)
                 vertexBuffer.ConfigureDeviceBuffers(graphicsDevice, resourceFactory);
 
-            ri.ResourceLayout = resourceFactory.CreateResourceLayout(
-                new ResourceLayoutDescription(resourceLayoutElementDescriptionList.ToArray()));
+            ri.ResourceLayout = ri.Own(factory.CreateResourceLayout(
+                new ResourceLayoutDescription(resourceLayoutElementDescriptionList.ToArray())));
 
-            ri.ResourceSet = resourceFactory.CreateResourceSet(
+            ri.ResourceSet = ri.Own(factory.CreateResourceSet(
                 new ResourceSetDescription(
                     ri.ResourceLayout,
                     bindableResourceList.ToArray()
                 )
-            );
+            ));
 
             for (var i = 0; i < nDrawables; ++i)
             {
@@ -211,30 +269,43 @@ namespace Veldrid.SceneGraph.RenderGraph
 
             pd.Outputs = framebuffer.OutputDescription;
 
-            ri.Pipeline = resourceFactory.CreateGraphicsPipeline(pd);
+            ri.Pipeline = ri.Own(factory.CreateGraphicsPipeline(pd));
 
             RenderInfoCache.Add(key, ri);
+            tracker.Track(this);
 
             return ri;
         }
 
+        /// <summary>
+        /// Disposes the pipelines and resources this state created, on every device. Drawing the state again creates
+        /// new ones.
+        /// </summary>
         public void ReleaseUnmanagedResources()
         {
+            var released = new List<IDisposable>();
             foreach (var entry in RenderInfoCache)
             {
-                var key = entry.Key;
-                var ri = entry.Value;
+                entry.Value.Release(released);
+                DeviceResourceTracker.Forget(entry.Key.Item1, this);
+            }
+            RenderInfoCache.Clear();
 
-                var f = key.Item2 as DisposeCollectorResourceFactory;
-                f.DisposeCollector.Remove(ri.Pipeline);
-                f.DisposeCollector.Remove(ri.ResourceLayout);
-                f.DisposeCollector.Remove(ri.ResourceSet);
-                f.DisposeCollector.Remove(ri.ModelViewBuffer);
+            foreach (var resource in released) resource.Dispose();
+        }
 
-                ri.Pipeline.Dispose();
-                ri.ResourceLayout.Dispose();
-                ri.ResourceSet.Dispose();
-                ri.ModelViewBuffer.Dispose();
+        void IDeviceResourceOwner.ReleaseDeviceResources(GraphicsDevice device, List<IDisposable> released)
+        {
+            List<Tuple<GraphicsDevice, ResourceFactory>> keys = null;
+            foreach (var key in RenderInfoCache.Keys)
+                if (key.Item1 == device)
+                    (keys ??= new List<Tuple<GraphicsDevice, ResourceFactory>>()).Add(key);
+
+            if (keys == null) return;
+            foreach (var key in keys)
+            {
+                RenderInfoCache[key].Release(released);
+                RenderInfoCache.Remove(key);
             }
         }
 
@@ -313,10 +384,14 @@ namespace Veldrid.SceneGraph.RenderGraph
         }
 
         /// <summary>
-        /// Disposes and forgets the shaders cached for <paramref name="gd"/>. Call before disposing the device.
+        /// Disposes the resources the scene created on <paramref name="gd"/> (buffers, textures, pipelines) and the
+        /// shaders cached for it. Call before disposing the device.
         /// </summary>
         public static void ReleaseDevice(GraphicsDevice gd)
         {
+            // Pipelines first: they use the shaders.
+            DeviceResourceTracker.ReleaseDevice(gd);
+
             var keys = new List<ShaderSetCacheKey>();
             foreach (var key in s_shaderSets.Keys)
                 if (key.Device == gd)

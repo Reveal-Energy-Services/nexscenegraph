@@ -16,7 +16,7 @@ namespace Veldrid.SceneGraph
         T[] UniformData { get; set; }
     }
 
-    public class Uniform<T> : Object, IUniform<T> where T : unmanaged
+    public class Uniform<T> : Object, IUniform<T>, IDeviceResourceOwner where T : unmanaged
     {
         private uint _hostBufStride;
         private uint _modifiedCount;
@@ -96,8 +96,13 @@ namespace Veldrid.SceneGraph
 
             if (false == DeviceBufferCache.TryGetValue(device, out var uniformBuffer))
             {
-                _uniformBuffer = factory.CreateBuffer(BufferDescription);
+                // The collector would keep it until the device is disposed; the tracker frees it once unused.
+                _uniformBuffer = DeviceResourceTracker.Untracked(factory).CreateBuffer(BufferDescription);
                 DeviceBufferCache.Add(device, _uniformBuffer);
+                DeviceResourceTracker.For(device).Track(this);
+
+                // A buffer recreated after a release must be filled even though the data has not changed since.
+                Dirty();
             }
 
             UpdateDeviceBuffers(device, factory);
@@ -120,6 +125,15 @@ namespace Veldrid.SceneGraph
                 device.UpdateBuffer(uniformBuffer, 0, uniformBufferStaging);
 
             _modifiedCount = 0;
+        }
+
+        void IDeviceResourceOwner.ReleaseDeviceResources(GraphicsDevice device, List<IDisposable> released)
+        {
+            DeviceBufferRangeCache.Remove(device);
+            if (!DeviceBufferCache.Remove(device, out var uniformBuffer)) return;
+
+            released.Add(uniformBuffer);
+            if (_uniformBuffer == uniformBuffer) _uniformBuffer = null;
         }
 
         public static IUniform<T> Create(string name,
